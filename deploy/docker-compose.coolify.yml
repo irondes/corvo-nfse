@@ -1,0 +1,188 @@
+# Coolify lab: external PostgreSQL, private S3, no public container ports.
+# All credentials are runtime environment variables, never build arguments.
+x-backend: &backend
+  image: corvo-api-coolify:local
+  environment: &backend-env
+    NODE_ENV: production
+    DEPLOYMENT_MODE: self_hosted
+    PORT: "3000"
+    WORKER_PORT: "3002"
+    API_PREFIX: v1
+    DATABASE_URL: ${DATABASE_URL:?Required}
+    DB_SCHEMA: corvo
+    DB_SSL: ${DB_SSL:-true}
+    DB_SSL_REJECT_UNAUTHORIZED: "true"
+    DB_POOL_MIN: "0"
+    DB_POOL_MAX: "10"
+    REDIS_URL: redis://redis:6379
+    RTC_CALCULATOR_URL: http://rtc-calculator:8080/api
+    NODE_OPTIONS: --max-old-space-size=768
+    CORS_ORIGINS: ${APP_ORIGIN:?Required}
+    DASHBOARD_URL: ${APP_ORIGIN:?Required}
+    APP_URL: ${APP_ORIGIN:?Required}/app
+    PUBLIC_API_URL: ${PUBLIC_API_URL:?Required}
+    PLATFORM_ADMIN_EMAILS: ${PLATFORM_ADMIN_EMAILS:?Required}
+    AUTH_SIGNUP_MODE: closed
+    AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:?Required}
+    AUTH_CSRF_SIGNING_SECRET: ${AUTH_CSRF_SIGNING_SECRET:?Required}
+    PUBLIC_CUSTOMER_SESSION_HMAC_SECRET: ${PUBLIC_CUSTOMER_SESSION_HMAC_SECRET:?Required}
+    SECRETS_ENCRYPTION_KEY: ${SECRETS_ENCRYPTION_KEY:?Required}
+    NFSE_MASTER_KEY: ${NFSE_MASTER_KEY:?Required}
+    OTP_HMAC_SECRET: ${OTP_HMAC_SECRET:?Required}
+    PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET:?Required}
+    EMAIL_PROVIDER: smtp
+    SMTP_URL: ${SMTP_URL:?Required}
+    EMAIL_FROM: ${EMAIL_FROM:?Required}
+    SUPPORT_EMAIL: ${SUPPORT_EMAIL:-}
+    STORAGE_PROVIDER: s3
+    STORAGE_S3_BUCKET: ${STORAGE_S3_BUCKET:?Required}
+    STORAGE_S3_REGION: ${STORAGE_S3_REGION:-auto}
+    STORAGE_S3_ENDPOINT: ${STORAGE_S3_ENDPOINT:?Required}
+    STORAGE_S3_ACCESS_KEY_ID: ${STORAGE_S3_ACCESS_KEY_ID:?Required}
+    STORAGE_S3_SECRET_ACCESS_KEY: ${STORAGE_S3_SECRET_ACCESS_KEY:?Required}
+    STORAGE_S3_FORCE_PATH_STYLE: "true"
+    NFSE_TEST_PROVIDER: fake
+    NFSE_SEFIN_ENVIRONMENT: restricted
+    FISCAL_DPS_LAYOUT: auto
+    NFE_TEST_PROVIDER: fake
+    NFE_PRODUCTION_ENABLED: "false"
+    NFSE_PROXY_MODE_ENABLED: "false"
+    PORTAL_PROBE_ENABLED: "false"
+    PORTAL_SYNC_ENABLED: "false"
+    MANUAL_REVIEW_SWEEP_ENABLED: "false"
+    MANUAL_REVIEW_WARN_ENABLED: "false"
+    DATA_RETENTION_ENABLED: "false"
+    LIFECYCLE_EMAILS_ENABLED: "false"
+    SENTRY_ENABLED: "false"
+    OTEL_ENABLED: "false"
+    TRUST_CF_CONNECTING_IP: "false"
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 30s
+  mem_limit: 1g
+  depends_on:
+    migrations:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+    rtc-calculator:
+      condition: service_healthy
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ['redis-server', '--appendonly', 'yes', '--maxmemory', '384mb', '--maxmemory-policy', 'noeviction']
+    mem_limit: 512m
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  migrations:
+    image: corvo-api-coolify:local
+    pull_policy: never
+    restart: "no"
+    healthcheck:
+      disable: true
+    environment:
+      NODE_ENV: production
+      DB_SCHEMA: corvo
+      DB_SSL: ${DB_SSL:-true}
+      DB_SSL_REJECT_UNAUTHORIZED: "true"
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:?Required}
+    command:
+      - node
+      - --input-type=module
+      - -e
+      - |
+          import { Client } from 'pg';
+          import { execFileSync } from 'node:child_process';
+          const url = process.env.MIGRATION_DATABASE_URL;
+          const tls = /^(1|true|yes|on)$/i.test(process.env.DB_SSL || '');
+          const client = new Client({ connectionString: url, ssl: tls ? { rejectUnauthorized: true } : false });
+          await client.connect();
+          try {
+            const { rows: [target] } = await client.query("SELECT current_database() AS db, current_user AS usr, r.rolsuper, r.rolcreaterole, r.rolbypassrls FROM pg_roles r WHERE r.rolname=current_user");
+            if (target.db !== 'corvo_nfse_lab' || target.usr !== 'corvo_lab' || target.rolsuper || target.rolcreaterole || target.rolbypassrls) throw new Error('Unexpected database or migration role');
+            const { rows: [runtime] } = await client.query("SELECT rolcanlogin, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication, rolinherit FROM pg_roles WHERE rolname='corvo_backend_runtime'");
+            if (!runtime?.rolcanlogin || runtime.rolsuper || runtime.rolbypassrls || runtime.rolcreaterole || runtime.rolcreatedb || runtime.rolreplication || runtime.rolinherit) throw new Error('Runtime role missing or overprivileged');
+            await client.query("SELECT pg_advisory_lock(hashtext('corvo-deploy-migrations'))");
+            execFileSync(process.execPath, ['node_modules/typeorm/cli.js', 'migration:run', '-d', 'dist/infra/database/data-source.js'], { stdio: 'inherit' });
+            await client.query('BEGIN');
+            await client.query('GRANT USAGE ON SCHEMA corvo TO corvo_backend_runtime');
+            await client.query('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA corvo TO corvo_backend_runtime');
+            await client.query('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA corvo TO corvo_backend_runtime');
+            await client.query('ALTER DEFAULT PRIVILEGES IN SCHEMA corvo GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO corvo_backend_runtime');
+            await client.query('ALTER DEFAULT PRIVILEGES IN SCHEMA corvo GRANT USAGE, SELECT ON SEQUENCES TO corvo_backend_runtime');
+            await client.query('REVOKE ALL ON TABLE corvo.migrations FROM corvo_backend_runtime');
+            await client.query('COMMIT');
+            console.log('Lab migrations and grants complete');
+          } finally {
+            await client.end();
+          }
+
+  rtc-calculator:
+    image: corvo-rtc-coolify:local
+    build:
+      context: ../
+      dockerfile: deploy/Dockerfile.rtc
+    init: true
+    restart: unless-stopped
+    mem_limit: 1536m
+    healthcheck:
+      test: ['CMD-SHELL', 'curl -fsS http://localhost:8080/api/calculadora/dados-abertos/versao || exit 1']
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 420s
+
+  api:
+    <<: *backend
+    build:
+      context: ../
+      dockerfile: deploy/Dockerfile.api
+    expose:
+      - "3000"
+
+  worker:
+    <<: *backend
+    pull_policy: never
+    environment:
+      <<: *backend-env
+      CORVO_RUNTIME_ROLE: worker
+      DB_APPLICATION_NAME: corvo-worker
+
+  web:
+    image: corvo-web-coolify:local
+    build:
+      context: ../
+      dockerfile: deploy/Dockerfile.web
+      args:
+        NEXT_PUBLIC_API_URL: /api/proxy/v1
+        NEXT_PUBLIC_GA_ID: ""
+        NEXT_PUBLIC_META_PIXEL_ID: ""
+    environment:
+      API_BASE_URL: http://api:3000
+      APP_ORIGIN: ${APP_ORIGIN:?Required}
+      SITE_ACCESS_MODE: open
+      NFE_PRODUCTION_ENABLED: "false"
+      SUPPORT_EMAIL: ${SUPPORT_EMAIL:-}
+      PROXY_SHARED_SECRET: ${PROXY_SHARED_SECRET:?Required}
+      TRUST_CF_CONNECTING_IP: "false"
+    expose:
+      - "3000"
+    depends_on:
+      api:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  redisdata:
